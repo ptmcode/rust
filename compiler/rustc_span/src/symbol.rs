@@ -3,13 +3,15 @@
 //! type, and vice versa.
 
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::ops::DerefMut;
+use std::sync::RwLock;
 use std::{fmt, str};
 
 use rustc_arena::DroplessArena;
 use rustc_data_structures::fx::FxBuildHasher;
 use rustc_data_structures::hash_table::{Entry, HashTable};
 use rustc_data_structures::stable_hash::{StableCompare, StableHash, StableHashCtxt, StableHasher};
-use rustc_data_structures::sync::Lock;
+use rustc_data_structures::sync::DynSync;
 use rustc_macros::{Decodable, Encodable, StableHash, symbols};
 use rustc_serialize::ContextOrd;
 
@@ -2910,7 +2912,8 @@ impl StableHash for ByteSymbol {
 // string with identical contents (e.g. "foo" and b"foo") are both interned,
 // only one copy will be stored and the resulting `Symbol` and `ByteSymbol`
 // will have the same index.
-pub(crate) struct Interner(Lock<InternerInner>);
+pub(crate) struct Interner(RwLock<InternerInner>);
+unsafe impl DynSync for Interner {}
 
 // The `&'static [u8]`s in this type actually point into the arena.
 //
@@ -2963,7 +2966,7 @@ impl Interner {
             )
         }
 
-        Interner(Lock::new(InternerInner { arena: Default::default(), indices, byte_strs }))
+        Interner(RwLock::new(InternerInner { arena: Default::default(), indices, byte_strs }))
     }
 
     fn intern_str(&self, str: &str) -> Symbol {
@@ -2979,26 +2982,26 @@ impl Interner {
         let hasher = FxBuildHasher::default();
         let hash_of_byte_str = hasher.hash_one(byte_str);
 
-        self.0.with_lock(|inner| {
-            match inner.indices.entry(
-                hash_of_byte_str,
-                |&(s, _)| s == byte_str,
-                |&(s, _)| hasher.hash_one(s),
-            ) {
-                Entry::Occupied(v) => v.get().1,
-                Entry::Vacant(view) => {
-                    let byte_str: &[u8] = inner.arena.alloc_slice(byte_str);
+        let mut inner = self.0.write().unwrap();
+        let inner = inner.deref_mut();
+        match inner.indices.entry(
+            hash_of_byte_str,
+            |&(s, _)| s == byte_str,
+            |&(s, _)| hasher.hash_one(s),
+        ) {
+            Entry::Occupied(v) => v.get().1,
+            Entry::Vacant(view) => {
+                let byte_str: &[u8] = inner.arena.alloc_slice(byte_str);
 
-                    // SAFETY: we can extend the arena allocation to `'static` because we
-                    // only access these while the arena is still alive.
-                    let byte_str: &'static [u8] = unsafe { &*(byte_str as *const [u8]) };
-                    let idx = inner.byte_strs.len() as u32;
-                    view.insert((byte_str, idx));
-                    inner.byte_strs.push(byte_str);
-                    idx
-                }
+                // SAFETY: we can extend the arena allocation to `'static` because we
+                // only access these while the arena is still alive.
+                let byte_str: &'static [u8] = unsafe { &*(byte_str as *const [u8]) };
+                let idx = inner.byte_strs.len() as u32;
+                view.insert((byte_str, idx));
+                inner.byte_strs.push(byte_str);
+                idx
             }
-        })
+        }
     }
 
     /// Get the symbol as a string.
@@ -3018,7 +3021,7 @@ impl Interner {
     }
 
     fn get_inner(&self, index: usize) -> &[u8] {
-        self.0.with_lock(|inner| inner.byte_strs[index])
+        self.0.read().unwrap().byte_strs[index]
     }
 }
 
